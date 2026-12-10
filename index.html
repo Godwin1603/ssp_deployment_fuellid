@@ -2046,7 +2046,7 @@
                     || (data.status && data.status.startsWith('Finished Cycle'))
                     || (data.instruction && (data.instruction.includes('REMOVE THE DOOR') || data.instruction.includes('REMOVE THE PLATE')));
 
-                // Side Signal Bars should signal OK/NG when finalized, OR flash NG immediately on active ref-point / distance NG
+                // Side Signal Bars should signal OK/NG when finalized, OR flash NG immediately on any confirmed defect / distance NG
                 if (isCycleFinalized) {
                     if (data.result === 'NG' || data.result === 'FAIL' || (data.instruction && (data.instruction.includes('NG - REMOVE') || data.instruction === 'NG'))) {
                         isNG = true;
@@ -2060,7 +2060,7 @@
                         const completeVoice = isNG ? 'Inspection NG. Remove the plate.' : 'Inspection OK. Remove the plate.';
                         speakDefect(completeVoice);
                     }
-                } else if (hasCatchPlugMisaligned || hasCatchPlugUnmeasuredBend || (isGaugePart && hasDistanceNG)) {
+                } else if (actualDefects.length > 0 || hasCatchPlugMisaligned || hasCatchPlugUnmeasuredBend || (isGaugePart && hasDistanceNG)) {
                     isNG = true;
                     _announcedCycleComplete = false;
                 } else if (isCycleInProgress) {

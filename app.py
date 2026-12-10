@@ -276,6 +276,7 @@ active_cycle_data = {
     "processing_thread_active": False,
     "ocr_thread_active": False,
     "defects_detected": set(),
+    "locked_front_defects": set(),
     "max_holes_detected": 0,
     "serial_votes": [],  # List of dicts: {"text": "123456", "confidence": 92.5}
     "back_frames_count": 0,
@@ -842,6 +843,7 @@ def finalize_report_and_rename(c_data):
                         c_data.setdefault("defects_detected", set()).discard("distance_out_of_spec")
                         c_data.setdefault("defects_detected", set()).discard("distance_ng")
 
+            c_data.setdefault("defects_detected", set()).update(c_data.get("locked_front_defects", ()))
             defects = list(c_data.get("defects_detected", []))
             if c_data is active_cycle_data:
                 current_cycle["defects"] = defects
@@ -1073,6 +1075,7 @@ def reset_cycle_state():
             "processing_thread_active": False,
             "ocr_thread_active": False,
             "defects_detected": set(),
+            "locked_front_defects": set(),
             "max_holes_detected": 0,
             "serial_votes": [],
             "back_frames_count": 0,
@@ -2811,29 +2814,40 @@ def yolo_worker_loop():
                         if d not in ("out_of_bounds", "distance_out_of_spec", "distance_ng", "catch_plug_misaligned", "catch_plug_bend")
                     )
 
+                    locked_front = active_cycle_data.setdefault("locked_front_defects", set())
                     for d in detected_classes:
                         if d not in tracker:
-                            tracker[d] = {"hit_count": 0, "miss_count": 0, "status": "PENDING"}
+                            tracker[d] = {"hit_count": 1, "miss_count": 0, "status": "PENDING"}
                         else:
                             tracker[d]["hit_count"] += 1
                             tracker[d]["miss_count"] = 0
 
-                        if tracker[d]["hit_count"] >= 2:
+                        if tracker[d]["hit_count"] >= 3:
                             tracker[d]["status"] = "CONFIRMED"
                             active_cycle_data["defects_detected"].add(d)
+                            if state == "WAITING_FRONT" or (has_front_detected and not has_back_detected):
+                                locked_front.add(d)
 
                     to_remove = []
                     for d, info in tracker.items():
                         if d not in detected_classes:
                             info["miss_count"] += 1
-                            if info["status"] == "PENDING" and info["miss_count"] >= 2:
+                            if info["status"] == "PENDING" and info["miss_count"] >= 15:
                                 to_remove.append(d)
                             elif info["status"] == "CONFIRMED" and info["miss_count"] >= 5:
+                                # Preserve confirmed front defects after flipping to Back / Remove
+                                if d in locked_front and state != "WAITING_FRONT":
+                                    continue
                                 to_remove.append(d)
                                 active_cycle_data["defects_detected"].discard(d)
+                                locked_front.discard(d)
 
                     for d in to_remove:
                         del tracker[d]
+
+                    # Keep confirmed front defects active throughout the cycle
+                    if state != "WAITING_FRONT" and locked_front:
+                        active_cycle_data["defects_detected"].update(locked_front)
 
                     active_cycle_data["defect_tracker"] = tracker
                     if active_cycle_data["temp_folder"] is not None or (state == "WAITING_BACK" and back_box is not None):
@@ -2897,7 +2911,7 @@ def yolo_worker_loop():
                             else:
                                 expected_model = "RECTANGLE"
 
-                            if time_stable >= 0.2 and active_cycle_data["front_frames_count"] >= 2:
+                            if time_stable >= 0.2 and active_cycle_data["front_frames_count"] >= 3:
                                 if ACTIVE_MODEL_KEY == "AUTO" and detected_shape in PART_MODELS and detected_shape != expected_model:
                                     logger.info(f"[State] Deferring front lock: front_class='{front_class}' ({expected_model}) disagrees with detected shape '{detected_shape}'")
                                     active_cycle_data["front_frames_count"] = 0
@@ -2943,6 +2957,9 @@ def yolo_worker_loop():
                                         pass
                                 active_cycle_data["temp_folder"] = None
                                 active_cycle_data["shape_votes"] = {}
+                                active_cycle_data["defects_detected"].clear()
+                                active_cycle_data["locked_front_defects"].clear()
+                                active_cycle_data["defect_tracker"] = {}
                                 if ACTIVE_MODEL_KEY == "AUTO":
                                     active_cycle_data["locked_model_key"] = None
                                     current_cycle["locked_part_type"] = None
@@ -3184,20 +3201,17 @@ def yolo_worker_loop():
                         current_defects.append("out_of_bounds")
                     current_cycle["defects"] = current_defects
                     
-                    # Defect result assignment: finalize result in WAITING_REMOVE, when back checks complete, or on active plug/distance NG
+                    # Defect result assignment: finalize result in WAITING_REMOVE, when back checks complete, or on any active defect/NG
                     is_back_done = (ocr_done or ocr_timeout) and (active_cycle_data.get("back_path") is not None)
-                    has_live_dist_or_plug_ng = any(
-                        d in active_cycle_data["defects_detected"]
-                        for d in ("catch_plug_misaligned", "catch_plug_bend", "distance_out_of_spec", "distance_ng")
-                    )
-                    if active_cycle_data["defects_detected"] and (cur_state == "WAITING_REMOVE" or is_back_done or has_live_dist_or_plug_ng):
+                    has_live_ng = bool(active_cycle_data["defects_detected"])
+                    if active_cycle_data["defects_detected"] and (cur_state == "WAITING_REMOVE" or is_back_done or has_live_ng):
                         current_cycle["instruction_color"] = "red"
                         current_cycle["result"] = "NG"
                     elif is_back_done and not active_cycle_data["defects_detected"]:
                         current_cycle["instruction_color"] = "green"
                         current_cycle["result"] = "PASS"
                     elif cur_state != "WAITING_REMOVE" and not current_cycle["status"].startswith("Finished Cycle"):
-                        if current_cycle["result"] in ["NG", "PASS"] and not is_back_done and not has_live_dist_or_plug_ng:
+                        if current_cycle["result"] in ["NG", "PASS"] and not is_back_done and not has_live_ng:
                             current_cycle["result"] = "Awaiting analysis..."
             if needs_reset:
                 reset_cycle_state()
