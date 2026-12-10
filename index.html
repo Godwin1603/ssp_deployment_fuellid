@@ -1084,6 +1084,10 @@
                     <span id="ui-distance-status-badge" style="font-size: 10px; font-weight: 800; padding: 2px 7px; border-radius: 4px; background: #e2e8f0; color: #475569;">INACTIVE</span>
                 </div>
                 <div style="display: flex; flex-direction: column; gap: 6px; margin-top: 6px;">
+                    <div style="display: flex; justify-content: space-between; align-items: center; font-size: 11px;">
+                        <span style="color: var(--text-muted); font-weight: 600;">Active Gauge:</span>
+                        <span id="ui-distance-gauge-name" style="font-weight: 800; padding: 1px 6px; border-radius: 4px; background: #e0f2fe; color: #0369a1;">--</span>
+                    </div>
                     <div style="display: flex; justify-content: space-between; align-items: baseline;">
                         <span style="color: var(--text-muted); font-size: 13px; font-weight: 700;">Measured:</span>
                         <span id="ui-distance-val" style="font-weight: 900; font-size: 24px; color: var(--text-main);">--.-- mm</span>
@@ -1697,7 +1701,9 @@
                 if (partBadge) {
                     if (lockedType) {
                         const displayName = lockedType === 'POLYGEN' ? 'POLYGON' : lockedType;
-                        partBadge.textContent = 'DOOR: ' + displayName;
+                        const gaugeSuffix = (lockedType === 'CIRCLE' && data.active_gauge_name && data.active_gauge_name.startsWith('CIRCLE_'))
+                            ? ' (' + data.active_gauge_name + ')' : '';
+                        partBadge.textContent = 'DOOR: ' + displayName + gaugeSuffix;
                         if (lockedType === 'CIRCLE') {
                             partBadge.style.background = '#fef3c7';
                             partBadge.style.color = '#92400e';
@@ -1819,6 +1825,7 @@
                 const catchPlugWideEl = document.getElementById('ui-catchplug-wide-status');
                 const distSection = document.getElementById('distance-section');
                 const distTitleEl = document.getElementById('ui-distance-title');
+                const distGaugeNameEl = document.getElementById('ui-distance-gauge-name');
                 const distNomEl = document.getElementById('ui-distance-nominal');
                 const distValEl = document.getElementById('ui-distance-val');
                 const distDevEl = document.getElementById('ui-distance-dev');
@@ -1863,11 +1870,16 @@
                 };
 
                 const isWaitingDoor = data.capture_state === 'WAITING_FRONT' || data.instruction === 'WAITING FOR DOOR' || (data.status && data.status.startsWith('Plate removed'));
+                const hasPlugRefFail = isGaugePart && !isWaitingDoor && (hasCatchPlugMisaligned || hasCatchPlugUnmeasuredBend);
                 if (isGaugePart && distData && distData.is_valid && !isWaitingDoor) {
                     if (distSection) distSection.style.display = 'block';
                     if (distDefectRow) distDefectRow.style.display = 'flex';
+                    const activeGaugeLabel = distData.model_name || data.active_gauge_name || 'SU21';
                     if (distTitleEl) {
-                        distTitleEl.textContent = 'Distance Gauge (' + (distData.model_name || 'SU21') + ')';
+                        distTitleEl.textContent = 'Distance Gauge (' + activeGaugeLabel + ')';
+                    }
+                    if (distGaugeNameEl) {
+                        distGaugeNameEl.textContent = activeGaugeLabel;
                     }
                     if (distNomEl && distData.nominal_mm !== undefined && distData.tolerance_mm !== undefined) {
                         distNomEl.textContent = Number(distData.nominal_mm).toFixed(2) + ' ± ' + Number(distData.tolerance_mm).toFixed(2) + ' mm';
@@ -1893,9 +1905,30 @@
                     if (distDefectStatus) {
                         updateDefectStatus(distDefectStatus, hasDistanceNG || distData.status !== 'OK');
                     }
+                } else if (hasPlugRefFail) {
+                    if (distSection) distSection.style.display = 'block';
+                    if (distDefectRow) distDefectRow.style.display = 'flex';
+                    const failGaugeLabel = data.active_gauge_name || data.locked_part_type || data.part_type || 'GAUGE';
+                    if (distTitleEl) {
+                        distTitleEl.textContent = 'Distance Gauge (' + failGaugeLabel + ')';
+                    }
+                    if (distGaugeNameEl) {
+                        distGaugeNameEl.textContent = failGaugeLabel;
+                    }
+                    if (distValEl) distValEl.textContent = 'REF NOT FOUND';
+                    if (distDevEl) distDevEl.textContent = '--.-- mm';
+                    if (distBadgeEl) {
+                        distBadgeEl.textContent = 'FAIL';
+                        distBadgeEl.style.background = '#fee2e2';
+                        distBadgeEl.style.color = '#b91c1c';
+                    }
+                    if (distDefectStatus) {
+                        updateDefectStatus(distDefectStatus, true);
+                    }
                 } else {
                     if (distSection) distSection.style.display = 'none';
                     if (distDefectRow) distDefectRow.style.display = 'none';
+                    if (distGaugeNameEl) distGaugeNameEl.textContent = '--';
                     if (distValEl) distValEl.textContent = '--.-- mm';
                     if (distDevEl) distDevEl.textContent = '--.-- mm';
                     if (distBadgeEl) {
@@ -2013,7 +2046,7 @@
                     || (data.status && data.status.startsWith('Finished Cycle'))
                     || (data.instruction && (data.instruction.includes('REMOVE THE DOOR') || data.instruction.includes('REMOVE THE PLATE')));
 
-                // Side Signal Bars should ONLY signal OK/NG when the cycle has actually evaluated and completed
+                // Side Signal Bars should signal OK/NG when finalized, OR flash NG immediately on active ref-point / distance NG
                 if (isCycleFinalized) {
                     if (data.result === 'NG' || data.result === 'FAIL' || (data.instruction && (data.instruction.includes('NG - REMOVE') || data.instruction === 'NG'))) {
                         isNG = true;
@@ -2027,6 +2060,9 @@
                         const completeVoice = isNG ? 'Inspection NG. Remove the plate.' : 'Inspection OK. Remove the plate.';
                         speakDefect(completeVoice);
                     }
+                } else if (hasCatchPlugMisaligned || hasCatchPlugUnmeasuredBend || (isGaugePart && hasDistanceNG)) {
+                    isNG = true;
+                    _announcedCycleComplete = false;
                 } else if (isCycleInProgress) {
                     _announcedCycleComplete = false;
                 } else if (!isCycleInProgress) {

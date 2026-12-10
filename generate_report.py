@@ -323,14 +323,15 @@ def create_inspection_report(
         [Paragraph("<b>Inspection Timestamp:</b>", cell_style), Paragraph(f"{date_str} {time_str}", cell_style)]
     ]
     is_rect_report = bool(model_name and ("RECTANGLE" in model_name.upper() or "SU21" in model_name.upper() or "LWB" in model_name.upper() or "POLYGEN" in model_name.upper() or "POLYGON" in model_name.upper() or "AI3" in model_name.upper() or "CIRCLE" in model_name.upper()))
-    if is_rect_report and distance_data and distance_data.get("mm") is not None:
+    has_distance_data = bool(distance_data and distance_data.get("mm") is not None)
+    if (is_rect_report or has_distance_data) and has_distance_data:
         d_val = float(distance_data["mm"])
         d_nom = float(distance_data.get("nominal_mm", 140.769))
         d_tol = float(distance_data.get("tolerance_mm", 1.0))
         d_dev = float(distance_data.get("dev", d_val - d_nom))
         d_stat = distance_data.get("status", "OK")
         d_color = "#10b981" if d_stat == "OK" else "#ef4444"
-        d_str = f"{d_val:.2f} mm (<font color='{d_color}'><b>{d_stat}</b></font>, Dev: {d_dev:+.2f} mm)"
+        d_str = f"{d_val:.2f} mm (<font color='{d_color}'><b>{d_stat}</b></font>, Dev: {d_dev:+.2f} mm, Spec: {d_nom:.2f} ± {d_tol:.2f})"
         gauge_lbl = distance_data.get("model_name", "SU21")
         result_details.append([Paragraph(f"<b>{gauge_lbl} Distance Gauge:</b>", cell_style), Paragraph(d_str, cell_style)])
     

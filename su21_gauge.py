@@ -16,6 +16,11 @@ import numpy as np
 logger = logging.getLogger("SU21Gauge")
 
 class SU21DistanceGauge:
+    _DEFAULT_VARIANT_BOXES = {
+        "SU21": [945, 1185, 1310, 1365],
+        "LWB": [880, 1376, 1268, 1553],
+    }
+
     def __init__(self, cfg_dir=None):
         if cfg_dir is None:
             # Look in SU21_gauge/gauge_cfg/SU21 first, then fallback to gauge_cfg/SU21
@@ -33,6 +38,7 @@ class SU21DistanceGauge:
             self.cfg = json.load(f)
 
         self.model_name = self.cfg.get("model", "SU21")
+        self.variant_box_ref = self.cfg.get("variant_box") or self._DEFAULT_VARIANT_BOXES.get(self.model_name)
         self.nominal_mm = float(self.cfg.get("nominal_mm", 140.769))
         self.tolerance_mm = float(self.cfg.get("tolerance_mm", 1.0))
         self.mm_per_px = float(self.cfg.get("mm_per_px", 0.12145729))
@@ -180,7 +186,7 @@ class SU21DistanceGauge:
                     "roi": self.roi_A_union,
                     "aligned_roi": self.roi_A_union,
                     "offset": off_s,
-                    "min_score": max(float(var.get("min_score", self.min_match_score)), 0.65),
+                    "min_score": max(float(var.get("min_score", self.min_match_score)), 0.78),
                 })
 
         self.shared_tmpl_A_variants = shared
@@ -235,8 +241,8 @@ class SU21DistanceGauge:
 
         thresh = self.min_match_score if min_score is None else min_score
         best_sc_factor = 1.0
-        # Dynamic recovery: if score is borderline (< thresh), test slight scale variations
-        if score < thresh:
+        # Dynamic recovery: if score is borderline (close to thresh), test slight scale variations
+        if (thresh - 0.15) <= score < thresh:
             best_score = score
             best_loc = loc
             for sc in (0.97, 0.985, 1.015, 1.03):
@@ -450,6 +456,35 @@ class SU21DistanceGauge:
             return None, 0.0, "normal", self.min_match_score
         return chosen[1], float(chosen[0]), chosen[2], float(chosen[3])
 
+    def _project_variant_box(self, H_inv=None, dx=0, dy=0, orig_w=None, orig_h=None, need_resize=False):
+        """Projects reference variant mark box (e.g., SU21/LWB embossment) into original frame coords."""
+        if not self.variant_box_ref or len(self.variant_box_ref) != 4:
+            return None
+        rx1, ry1, rx2, ry2 = [float(v) for v in self.variant_box_ref]
+        if H_inv is not None:
+            corners = np.array([[[rx1, ry1]], [[rx2, ry1]], [[rx2, ry2]], [[rx1, ry2]]], dtype=np.float32)
+            pts = cv2.perspectiveTransform(corners, H_inv).reshape(-1, 2)
+            x1, y1 = float(pts[:, 0].min()), float(pts[:, 1].min())
+            x2, y2 = float(pts[:, 0].max()), float(pts[:, 1].max())
+        else:
+            x1, y1, x2, y2 = rx1 + dx, ry1 + dy, rx2 + dx, ry2 + dy
+
+        w_out = float(orig_w or self.w)
+        h_out = float(orig_h or self.h)
+        if need_resize:
+            sx = w_out / float(self.w)
+            sy = h_out / float(self.h)
+            x1, x2 = x1 * sx, x2 * sx
+            y1, y2 = y1 * sy, y2 * sy
+
+        ix1 = max(0, min(int(w_out) - 1, int(round(x1))))
+        iy1 = max(0, min(int(h_out) - 1, int(round(y1))))
+        ix2 = max(0, min(int(w_out) - 1, int(round(x2))))
+        iy2 = max(0, min(int(h_out) - 1, int(round(y2))))
+        if ix2 <= ix1 or iy2 <= iy1:
+            return None
+        return [ix1, iy1, ix2, iy2]
+
     def measure(self, frame, plug_box=None, plug_class=None, precomputed=None, back_box=None):
         """
         Runs full alignment, feature location, and distance calculation on a camera frame.
@@ -505,8 +540,7 @@ class SU21DistanceGauge:
         # If aligned frame is available, measure on warped frame
         fail_reason = "catch_plug_bend" if plug_class in ("catchplug_bend", "catchplug_wide") else "catch_plug_misaligned"
         if H is not None:
-            work = cv2.warpPerspective(scaled_frame, H, (self.w, self.h))
-            work_gray = self.preprocess(work)
+            work_gray = cv2.warpPerspective(gray, H, (self.w, self.h))
             warped_plug_box = self._warp_box(scaled_plug_box, H)
 
             pa, sa, var_a, thresh_a = self.locate_A(work_gray, guided_box=warped_plug_box, aligned=True)
@@ -521,6 +555,13 @@ class SU21DistanceGauge:
                 if pa_g is not None and sa_g >= thresh_g:
                     pa, sa, var_a, thresh_a = pa_g, sa_g, var_g, thresh_g
 
+            # YOLO catch plug anchor fallback before cross-model brute-force search
+            if (pa is None or sa < thresh_a) and warped_plug_box is not None:
+                pa = self._plug_box_to_point(warped_plug_box, plug_class)
+                sa = 0.85
+                thresh_a = self.min_match_score
+                var_a = f"yolo_{plug_class or 'catch_plug'}"
+
             # Cross-model shared Template A fallback (within this gauge's own ROI only)
             if (pa is None or sa < thresh_a) and self.shared_tmpl_A_variants:
                 pa_sh, sa_sh, var_sh, thresh_sh = self.locate_A(
@@ -530,17 +571,10 @@ class SU21DistanceGauge:
                     pa, sa, var_a, thresh_a = pa_sh, sa_sh, var_sh, thresh_sh
                 elif inl >= 10:
                     pa_sg, sa_sg, var_sg, thresh_sg = self.locate_A_gradient(
-                        work_gray, guided_box=warped_plug_box, margin=20, min_grad_score=0.50, variants=self.shared_tmpl_A_variants
+                        work_gray, guided_box=warped_plug_box, margin=20, min_grad_score=0.58, variants=self.shared_tmpl_A_variants
                     )
                     if pa_sg is not None and sa_sg >= thresh_sg:
                         pa, sa, var_a, thresh_a = pa_sg, sa_sg, var_sg, thresh_sg
-
-            # YOLO catch plug anchor fallback if all Template A variants scored below threshold
-            if (pa is None or sa < thresh_a) and warped_plug_box is not None:
-                pa = self._plug_box_to_point(warped_plug_box, plug_class)
-                sa = 0.85
-                thresh_a = self.min_match_score
-                var_a = f"yolo_{plug_class or 'catch_plug'}"
 
             # Template B is always in a fixed place on the aligned part
             pb, sb = self.locate_B_aligned(work_gray)
@@ -568,9 +602,13 @@ class SU21DistanceGauge:
                         else:
                             pt_a = (float(pts_orig[0][0]), float(pts_orig[0][1]))
                             pt_b = (float(pts_orig[1][0]), float(pts_orig[1][1]))
+                        variant_box = self._project_variant_box(
+                            H_inv=H_inv, orig_w=orig_w, orig_h=orig_h, need_resize=need_resize
+                        )
                     except Exception:
                         pt_a = None
                         pt_b = None
+                        variant_box = None
 
                     return {
                         "model_name": self.model_name,
@@ -584,6 +622,7 @@ class SU21DistanceGauge:
                         "template_A_variant": var_a,
                         "pt_a": pt_a,
                         "pt_b": pt_b,
+                        "variant_box": variant_box,
                         "is_valid": True
                     }
                 else:
@@ -639,6 +678,10 @@ class SU21DistanceGauge:
                         pt_a = (float(pa_dir[0]), float(pa_dir[1]))
                         pt_b = (float(pb_dir[0]), float(pb_dir[1]))
 
+                    variant_box = self._project_variant_box(
+                        dx=dx, dy=dy, orig_w=orig_w, orig_h=orig_h, need_resize=need_resize
+                    )
+
                     return {
                         "model_name": self.model_name,
                         "status": status,
@@ -651,6 +694,7 @@ class SU21DistanceGauge:
                         "template_A_variant": var_dir,
                         "pt_a": pt_a,
                         "pt_b": pt_b,
+                        "variant_box": variant_box,
                         "is_valid": True,
                         "dynamic_recovery": True
                     }
@@ -771,7 +815,7 @@ class SU21DistanceGauge:
 
 class RectangleDistanceGauge:
     """
-    Multi-variant distance gauge dispatcher for Rectangle (SU21, LWB), Polygon (AI3), and Circle (CIRCLE_1, CIRCLE_2).
+    Multi-variant distance gauge dispatcher for Rectangle (SU21, LWB), Polygon (AI3), and Circle (CIRCLE_1).
     Routes to the matching variant via YOLO/part hint or ORB reference inliers.
     """
     def __init__(self):
@@ -792,10 +836,9 @@ class RectangleDistanceGauge:
         if os.path.exists(os.path.join(ai3_dir, "config.json")):
             self.gauges["AI3"] = SU21DistanceGauge(cfg_dir=ai3_dir)
 
-        for cname in ("CIRCLE_1", "CIRCLE_2"):
-            cdir = os.path.join(base_dir, "Circle_Guage", "gauge_cfg", cname)
-            if os.path.exists(os.path.join(cdir, "config.json")):
-                self.gauges[cname] = SU21DistanceGauge(cfg_dir=cdir)
+        circle1_dir = os.path.join(base_dir, "Circle_Guage", "gauge_cfg", "CIRCLE_1")
+        if os.path.exists(os.path.join(circle1_dir, "config.json")):
+            self.gauges["CIRCLE_1"] = SU21DistanceGauge(cfg_dir=circle1_dir)
 
         if not self.gauges:
             raise FileNotFoundError("No distance gauge configurations found (SU21, LWB, AI3, or CIRCLE).")
@@ -815,8 +858,8 @@ class RectangleDistanceGauge:
             return "SU21"
         if v in ("AI3", "POLYGEN", "POLYGON", "POLY"):
             return "AI3"
-        if v in ("CIRCLE", "CIRCLE_1", "CIRCLE_2", "CRICLE"):
-            return "CIRCLE"
+        if v in ("CIRCLE_1", "CIRCLE_2", "CIRCLE", "CRICLE"):
+            return "CIRCLE_1"
         return None
 
     def _select_best_by_inliers(self, frame, candidates):

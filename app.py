@@ -192,8 +192,10 @@ RECT_BACK_FEATURE_CLASSES = {"back", "serial", "serial_area", "holes", "catch_pl
 
 def format_detection_label(class_name):
     """Formats a raw lowercase YOLO class name for display on video overlays."""
-    if class_name in {"su2i", "lwd"}:
-        return class_name.upper()
+    if class_name in {"lwd", "lwb"}:
+        return "LWB"
+    if class_name == "su2i":
+        return "SU2I"
     return (
         class_name.replace("cricle", "circle")
         .replace("polygen", "polygon")
@@ -294,6 +296,7 @@ active_cycle_data = {
     "defect_frame_path": None,  # Path to annotated frame saved when first defect is detected on front
     "locked_model_key": None,
     "rect_variant": None,
+    "circle_variant": None,
     "rect_no_variant_frames": 0,
     "shape_votes": {},
     "front_missing_frames": 0,
@@ -305,6 +308,9 @@ active_cycle_data = {
     "dist_last_model": None,
     "dist_last_center": None,
     "dist_hold_frames": 0,
+    "report_distance_measurement": None,
+    "report_distance_frame": None,
+    "clean_back_raw": None,
     "plug_fail_streak": 0,
     "plug_fail_start_time": None,
     "plug_fail_reason": None,
@@ -368,8 +374,8 @@ def _get_fast_orb_state():
             return _FAST_ORB_STATE
         if SU21_GAUGE is None or not getattr(SU21_GAUGE, "gauges", None):
             return None
-        target_w = 800
-        orb = cv2.ORB_create(1200)
+        target_w = 480
+        orb = cv2.ORB_create(500)
         bf = cv2.BFMatcher(cv2.NORM_HAMMING)
         ref_db = {}
         for gkey, gauge in SU21_GAUGE.gauges.items():
@@ -699,10 +705,7 @@ def process_ocr_async(crop_img, temp_folder, crop_num, c_data):
                             back_img = latest_raw_frame.copy()
 
                         if back_img is not None:
-                            dist_res = c_data.get("distance_measurement")
-                            if dist_res and dist_res.get("is_valid") and SU21_GAUGE is not None:
-                                SU21_GAUGE.draw_overlay(back_img, dist_res, scale=1.0)
-                                c_data["distance_overlay_drawn"] = True
+                            c_data["clean_back_raw"] = back_img.copy()
                             back_file = os.path.join(c_data["temp_folder"], "back.jpg")
                             cv2.imwrite(back_file, back_img, [cv2.IMWRITE_JPEG_QUALITY, 95])
                             c_data["back_path"] = back_file
@@ -828,9 +831,11 @@ def finalize_report_and_rename(c_data):
                 c_data.setdefault("defects_detected", set()).discard("distance_out_of_spec")
                 c_data.setdefault("defects_detected", set()).discard("distance_ng")
                 c_data["distance_measurement"] = None
+                c_data["report_distance_measurement"] = None
             else:
-                dm = c_data.get("distance_measurement")
+                dm = c_data.get("distance_measurement") or c_data.get("report_distance_measurement")
                 if dm and dm.get("is_valid"):
+                    c_data["distance_measurement"] = dm
                     if dm.get("status") == "NG":
                         c_data.setdefault("defects_detected", set()).add("distance_out_of_spec")
                     else:
@@ -886,23 +891,16 @@ def finalize_report_and_rename(c_data):
         # Path of the report within the temp folder matching the folder_name
         temp_report_path = os.path.join(temp_dir, f"{folder_name}.pdf")
 
-        # Ensure back image has distance overlay if distance measurement was recorded and not yet drawn (Rectangle/Polygon)
-        if is_gauge_cycle and c_data.get("distance_measurement") and c_data["distance_measurement"].get("is_valid") and not c_data.get("distance_overlay_drawn") and SU21_GAUGE is not None:
-            if back and os.path.exists(back):
-                try:
-                    back_img = cv2.imread(back)
-                    if back_img is not None:
-                        SU21_GAUGE.draw_overlay(back_img, c_data["distance_measurement"], scale=1.0)
-                        cv2.imwrite(back, back_img, [cv2.IMWRITE_JPEG_QUALITY, 95])
-                        c_data["distance_overlay_drawn"] = True
-                except Exception as b_err:
-                    logger.error(f"[Finalize] Error updating back image overlay: {b_err}")
+        # Ensure back image and dedicated distance image have clean single distance overlay before building PDF
+        dm_final = c_data.get("distance_measurement") or c_data.get("report_distance_measurement")
+        if is_gauge_cycle and dm_final and dm_final.get("is_valid") and not c_data.get("distance_overlay_drawn") and SU21_GAUGE is not None:
+            _stamp_final_distance_overlay(c_data)
 
         # Create report PDF in a separate process to avoid GIL lag
         import subprocess, json, sys
         dist_meta = None
-        if is_gauge_cycle and c_data.get("distance_measurement"):
-            dm = c_data["distance_measurement"]
+        if is_gauge_cycle and dm_final and dm_final.get("is_valid"):
+            dm = dm_final
             dist_meta = {
                 "model_name": str(dm.get("model_name", "SU21")),
                 "mm": float(dm["mm"]) if dm.get("mm") is not None else None,
@@ -958,6 +956,13 @@ def finalize_report_and_rename(c_data):
             if os.path.exists(old_defect_path):
                 os.rename(old_defect_path, new_defect_path)
                 print(f"[Finalize Thread] Renamed defect frame to: {folder_name}_defect.jpg")
+
+            # Rename distance-annotated frame if it exists
+            old_dist_path = os.path.join(final_dir, "dist_frame.jpg")
+            new_dist_path = os.path.join(final_dir, f"{folder_name}_dist.jpg")
+            if os.path.exists(old_dist_path):
+                os.rename(old_dist_path, new_dist_path)
+                print(f"[Finalize Thread] Renamed distance frame to: {folder_name}_dist.jpg")
             
             print(f"[Finalize Thread] Renamed images to match folder name: {folder_name}")
         except Exception as rename_err:
@@ -986,21 +991,33 @@ def finalize_report_and_rename(c_data):
         print(f"[Finalize Thread] Error: {e}")
 
 def _stamp_final_distance_overlay(c_data):
-    """Draws latest stabilized distance overlay onto the back image file before report generation."""
+    """Draws latest stabilized distance overlay cleanly onto an unannotated back frame before report generation."""
     try:
         if SU21_GAUGE is None:
             return
-        dm = c_data.get("distance_measurement")
+        dm = c_data.get("distance_measurement") or c_data.get("report_distance_measurement")
         if not dm or not dm.get("is_valid"):
             return
+        c_data["distance_measurement"] = dm
         back_file = c_data.get("back_path")
-        if back_file and os.path.exists(back_file):
-            back_img = cv2.imread(back_file)
-            if back_img is not None:
-                SU21_GAUGE.draw_overlay(back_img, dm, scale=1.0)
-                cv2.imwrite(back_file, back_img, [cv2.IMWRITE_JPEG_QUALITY, 95])
-                c_data["distance_overlay_drawn"] = True
-                logger.info(f"[Distance Gauge] Stamped final stabilized measurement ({dm.get('mm', 0):.2f} mm) on {back_file}")
+        temp_dir = c_data.get("temp_folder")
+
+        base_img = c_data.get("report_distance_frame")
+        if base_img is None:
+            base_img = c_data.get("clean_back_raw")
+        if base_img is None and back_file and os.path.exists(back_file) and not c_data.get("distance_overlay_drawn"):
+            base_img = cv2.imread(back_file)
+
+        if base_img is not None:
+            dist_img = base_img.copy()
+            SU21_GAUGE.draw_overlay(dist_img, dm, scale=1.0)
+            if back_file:
+                cv2.imwrite(back_file, dist_img, [cv2.IMWRITE_JPEG_QUALITY, 95])
+            if temp_dir and os.path.exists(temp_dir):
+                dist_file = os.path.join(temp_dir, "dist_frame.jpg")
+                cv2.imwrite(dist_file, dist_img, [cv2.IMWRITE_JPEG_QUALITY, 95])
+            c_data["distance_overlay_drawn"] = True
+            logger.info(f"[Distance Gauge] Stamped final stabilized measurement ({dm.get('mm', 0):.2f} mm) on {back_file}")
     except Exception as e:
         logger.error(f"[Distance Gauge] Error stamping final distance overlay: {e}")
 
@@ -1078,6 +1095,7 @@ def reset_cycle_state():
             "latest_back_frame": None,
             "locked_model_key": None if ACTIVE_MODEL_KEY == "AUTO" else ACTIVE_MODEL_KEY,
             "rect_variant": None,
+            "circle_variant": None,
             "rect_no_variant_frames": 0,
             "shape_votes": {},
             "front_missing_frames": 0,
@@ -1089,6 +1107,9 @@ def reset_cycle_state():
             "dist_last_model": None,
             "dist_last_center": None,
             "dist_hold_frames": 0,
+            "report_distance_measurement": None,
+            "report_distance_frame": None,
+            "clean_back_raw": None,
             "plug_fail_streak": 0,
             "plug_fail_start_time": None,
             "plug_fail_reason": None,
@@ -1710,8 +1731,8 @@ def video_processing_loop():
                     color = (255, 255, 0)
                 elif class_name == "catch_plug":
                     color = (255, 200, 0)
-                elif class_name in ["lwd", "su2i", "wide"]:
-                    color = (255, 140, 0)
+                elif class_name in ["lwd", "lwb", "su2i", "wide"]:
+                    color = (0, 115, 255)
                     text_color = (255, 255, 255)
                 elif class_name in DEFECT_CLASSES:
                     color = (0, 0, 255) # Red box
@@ -1884,34 +1905,6 @@ def yolo_worker_loop():
                     current_cycle["part_type"] = manual_key
             elif locked_key and locked_key in PART_MODELS and PART_MODELS[locked_key]["model"] is not None and state != "WAITING_FRONT":
                 active_model_key = locked_key
-                # In WAITING_BACK (AUTO mode) before back is captured, verify with fast back-panel ORB matching
-                # so a Circle/Polygon/Rectangle back is never trapped in the wrong locked model.
-                if state == "WAITING_BACK" and active_cycle_data.get("back_path") is None:
-                    orb_back = _match_back_part_orb(frame_to_process)
-                    with lock:
-                        if orb_back is not None and orb_back != locked_key and orb_back in PART_MODELS and PART_MODELS[orb_back]["model"] is not None:
-                            if active_cycle_data.get("orb_override_key") == orb_back:
-                                active_cycle_data["orb_override_count"] = active_cycle_data.get("orb_override_count", 0) + 1
-                            else:
-                                active_cycle_data["orb_override_key"] = orb_back
-                                active_cycle_data["orb_override_count"] = 1
-                            if active_cycle_data["orb_override_count"] >= 2:
-                                logger.info(f"[Model Auto-Correct] Corrected model from {locked_key} to {orb_back} via back-panel ORB match")
-                                active_model_key = orb_back
-                                active_cycle_data["locked_model_key"] = orb_back
-                                active_cycle_data["front_type"] = "circle" if orb_back == "CIRCLE" else ("polygen" if orb_back == "POLYGEN" else "standard")
-                                active_cycle_data["distance_measurement"] = None
-                                active_cycle_data["rect_variant"] = None
-                                active_cycle_data["rect_no_variant_frames"] = 0
-                                active_cycle_data["back_confirmed_frames"] = 0
-                                active_cycle_data["orb_override_key"] = None
-                                active_cycle_data["orb_override_count"] = 0
-                                current_cycle["locked_part_type"] = "POLYGON" if orb_back == "POLYGEN" else orb_back
-                                current_cycle["part_type"] = "POLYGON" if orb_back == "POLYGEN" else orb_back
-                                current_cycle["gauge_distance"] = None
-                        else:
-                            active_cycle_data["orb_override_key"] = None
-                            active_cycle_data["orb_override_count"] = 0
             else:
                 # In WAITING_FRONT or when searching: dynamically adjust to whatever part they are showing!
                 cached_geom = get_fueldoor_geometry(frame_to_process, use_orb=True)
@@ -2223,8 +2216,8 @@ def yolo_worker_loop():
                     elif class_name in ["back", "circle_back", "cricle_back", "polygen_back", "polygon_back"]: color = (255, 0, 255)
                     elif class_name in ["serial", "serial_area"]: color = (255, 255, 0)
                     elif class_name == "catch_plug": color = (255, 200, 0)
-                    elif class_name in ["lwd", "su2i", "wide"]:
-                        color = (255, 140, 0)
+                    elif class_name in ["lwd", "lwb", "su2i", "wide"]:
+                        color = (0, 115, 255)
                         text_color = (255, 255, 255)
                     elif class_name in DEFECT_CLASSES: 
                         color = (0, 0, 255) # Red box
@@ -2343,22 +2336,75 @@ def yolo_worker_loop():
             is_gauge_model = is_rectangle_model or is_polygen_model or is_circle_model
 
             front_only_visible = (front_box is not None) and (not has_back_detected) and (detected_back_panel_class is None)
+            # Lazy back-model ORB auto-correct: ONLY run when YOLO found NO back panel/serial/holes for locked_key
+            if (
+                (not manual_key or manual_key == "AUTO")
+                and locked_key
+                and state == "WAITING_BACK"
+                and active_cycle_data.get("back_path") is None
+                and not has_back_detected
+                and detected_back_panel_class is None
+                and not has_serial_detected
+                and not has_holes_detected
+                and not front_only_visible
+            ):
+                orb_back = _match_back_part_orb(frame_to_process)
+                with lock:
+                    if orb_back is not None and orb_back != locked_key and orb_back in PART_MODELS and PART_MODELS[orb_back]["model"] is not None:
+                        if active_cycle_data.get("orb_override_key") == orb_back:
+                            active_cycle_data["orb_override_count"] = active_cycle_data.get("orb_override_count", 0) + 1
+                        else:
+                            active_cycle_data["orb_override_key"] = orb_back
+                            active_cycle_data["orb_override_count"] = 1
+                        if active_cycle_data["orb_override_count"] >= 2:
+                            logger.info(f"[Model Auto-Correct] Corrected model from {locked_key} to {orb_back} via back-panel ORB match")
+                            active_model_key = orb_back
+                            active_cycle_data["locked_model_key"] = orb_back
+                            active_cycle_data["front_type"] = "circle" if orb_back == "CIRCLE" else ("polygen" if orb_back == "POLYGEN" else "standard")
+                            active_cycle_data["distance_measurement"] = None
+                            active_cycle_data["report_distance_measurement"] = None
+                            active_cycle_data["report_distance_frame"] = None
+                            active_cycle_data["rect_variant"] = None
+                            active_cycle_data["circle_variant"] = None
+                            active_cycle_data["rect_no_variant_frames"] = 0
+                            active_cycle_data["back_confirmed_frames"] = 0
+                            active_cycle_data["orb_override_key"] = None
+                            active_cycle_data["orb_override_count"] = 0
+                            current_cycle["locked_part_type"] = "POLYGON" if orb_back == "POLYGEN" else orb_back
+                            current_cycle["part_type"] = "POLYGON" if orb_back == "POLYGEN" else orb_back
+                            current_cycle["gauge_distance"] = None
+                    else:
+                        active_cycle_data["orb_override_key"] = None
+                        active_cycle_data["orb_override_count"] = 0
+            elif has_back_detected or detected_back_panel_class is not None:
+                with lock:
+                    active_cycle_data["orb_override_key"] = None
+                    active_cycle_data["orb_override_count"] = 0
+
             orb_switching = active_cycle_data.get("orb_override_count", 0) > 0
+            back_already_confirmed = (
+                state == "WAITING_BACK"
+                and active_cycle_data.get("back_path") is not None
+                and (has_back_detected or has_serial_detected or has_holes_detected)
+                and not front_only_visible
+            )
             if is_polygen_model:
                 variant_hint = "AI3"
                 should_run_gauge = (
-                    detected_back_panel_class in PART_MODELS["POLYGEN"]["back_classes"]
+                    (detected_back_panel_class in PART_MODELS["POLYGEN"]["back_classes"])
+                    or back_already_confirmed
                 ) and not orb_switching
             elif is_circle_model:
-                variant_hint = "CIRCLE"
+                variant_hint = "CIRCLE_1"
                 should_run_gauge = (
-                    detected_back_panel_class in PART_MODELS["CIRCLE"]["back_classes"]
+                    (detected_back_panel_class in PART_MODELS["CIRCLE"]["back_classes"])
+                    or back_already_confirmed
                 ) and not orb_switching
             elif is_rectangle_model:
                 if rect_variant_frame is not None:
                     active_cycle_data["rect_variant"] = rect_variant_frame
                     active_cycle_data["rect_no_variant_frames"] = 0
-                rect_detected_back = detected_back_panel_class in PART_MODELS["RECTANGLE"]["back_classes"]
+                rect_detected_back = (detected_back_panel_class in PART_MODELS["RECTANGLE"]["back_classes"]) or back_already_confirmed
                 rect_variant_hint = rect_variant_frame or active_cycle_data.get("rect_variant")
                 if rect_detected_back:
                     if rect_variant_hint is not None:
@@ -2390,6 +2436,29 @@ def yolo_worker_loop():
                 except Exception as g_err:
                     logger.error(f"[Distance Gauge] Error during measurement: {g_err}")
 
+            # Fallback variant mark annotation on live/saved frames when YOLO skips su2i/lwd under glare/shadow
+            if is_rectangle_model and distance_measurement_res and distance_measurement_res.get("is_valid"):
+                has_variant_mark = any(d["class_name"] in ("su2i", "lwd", "lwb") for d in new_detections)
+                vbox = distance_measurement_res.get("variant_box")
+                dm_name = distance_measurement_res.get("model_name")
+                if not has_variant_mark and vbox and dm_name in ("SU21", "LWB"):
+                    v_cls = "lwb" if dm_name == "LWB" else "su2i"
+                    vx1, vy1, vx2, vy2 = [int(v) for v in vbox]
+                    new_detections.append({
+                        "box": [vx1, vy1, vx2, vy2],
+                        "class_name": v_cls,
+                        "mask": None,
+                        "conf": 0.90,
+                    })
+                    v_color = (0, 115, 255)
+                    v_label = format_detection_label(v_cls)
+                    (tw, th), _ = cv2.getTextSize(v_label, cv2.FONT_HERSHEY_SIMPLEX, 0.8, 2)
+                    tx = vx1
+                    ty = max(vy1 - 10, th + 10)
+                    cv2.rectangle(annotated_frame, (vx1, vy1), (vx2, vy2), v_color, 3)
+                    cv2.rectangle(annotated_frame, (tx, ty - th - 4), (tx + tw, ty + 2), v_color, -1)
+                    cv2.putText(annotated_frame, v_label, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
+
             with lock:
                 if not is_gauge_model:
                     # Clear distance overlay, gauge data, and distance defects if active part is not a gauge model
@@ -2402,6 +2471,8 @@ def yolo_worker_loop():
                     active_cycle_data["dist_last_model"] = None
                     active_cycle_data["dist_last_center"] = None
                     active_cycle_data["dist_hold_frames"] = 0
+                    active_cycle_data["report_distance_measurement"] = None
+                    active_cycle_data["report_distance_frame"] = None
                     _reset_plug_fail_state(active_cycle_data, clear_defects=True)
                     active_cycle_data["defects_detected"].discard("distance_out_of_spec")
                     active_cycle_data["defects_detected"].discard("distance_ng")
@@ -2430,6 +2501,8 @@ def yolo_worker_loop():
                             active_cycle_data["dist_last_center"] = cur_part_center
 
                     if distance_measurement_res and distance_measurement_res.get("is_valid") and distance_measurement_res.get("mm") is not None:
+                        if is_circle_model and distance_measurement_res.get("model_name") == "CIRCLE_1":
+                            active_cycle_data["circle_variant"] = "CIRCLE_1"
                         _reset_plug_fail_state(active_cycle_data, clear_defects=True)
                         active_cycle_data["dist_hold_frames"] = 0
                         if cur_part_center is not None:
@@ -2495,6 +2568,8 @@ def yolo_worker_loop():
                                 has_defect_detected = True
                                 active_cycle_data["defects_detected"].add("distance_out_of_spec")
                                 active_cycle_data["distance_measurement"] = distance_measurement_res
+                                active_cycle_data["report_distance_measurement"] = dict(distance_measurement_res)
+                                active_cycle_data["report_distance_frame"] = frame_to_process.copy()
                                 current_distance_overlay = distance_measurement_res
                                 current_cycle["gauge_distance"] = distance_measurement_res
                                 try:
@@ -2504,11 +2579,16 @@ def yolo_worker_loop():
                                     logger.error(f"[Distance Gauge] Error logging NG: {g_log_err}")
                             else:
                                 # Hold prior confirmed/OK overlay while 1st NG frame awaits confirmation
+                                if active_cycle_data.get("report_distance_measurement") is None:
+                                    active_cycle_data["report_distance_measurement"] = dict(distance_measurement_res)
+                                    active_cycle_data["report_distance_frame"] = frame_to_process.copy()
                                 current_distance_overlay = active_cycle_data.get("distance_measurement") or distance_measurement_res
                                 current_cycle["gauge_distance"] = active_cycle_data.get("distance_measurement")
                         else:
                             active_cycle_data["dist_ng_streak"] = 0
                             active_cycle_data["distance_measurement"] = distance_measurement_res
+                            active_cycle_data["report_distance_measurement"] = dict(distance_measurement_res)
+                            active_cycle_data["report_distance_frame"] = frame_to_process.copy()
                             current_distance_overlay = distance_measurement_res
                             current_cycle["gauge_distance"] = distance_measurement_res
                             active_cycle_data["defects_detected"].discard("distance_out_of_spec")
@@ -2534,40 +2614,52 @@ def yolo_worker_loop():
                         current_cycle["gauge_distance"] = None
 
                     # --- Debounced Catch-Plug Unmeasurable / Misaligned Alarm ---
-                    # Trigger only when back panel is settled, stationary, and inside ROI for N frames AND T seconds
+                    # Trigger when back panel is settled and gauge fails to locate reference point
                     if not (distance_measurement_res and distance_measurement_res.get("is_valid")):
                         gauge_cfg = APP_CONFIG.get("ai", {}).get("gauge", {}) if isinstance(APP_CONFIG.get("ai"), dict) else {}
-                        plug_settle_sec = float(gauge_cfg.get("plug_settle_sec", 0.8))
-                        plug_fail_min_frames = int(gauge_cfg.get("plug_fail_min_frames", 5))
-                        plug_fail_min_sec = float(gauge_cfg.get("plug_fail_min_sec", 1.5))
+                        plug_settle_sec = float(gauge_cfg.get("plug_settle_sec", 0.4))
+                        plug_fail_min_frames = int(gauge_cfg.get("plug_fail_min_frames", 3))
+                        plug_fail_min_sec = float(gauge_cfg.get("plug_fail_min_sec", 0.9))
 
                         now_ts = time.time()
+                        has_any_back = (detected_back_panel_class is not None) or has_back_detected or has_serial_detected or has_holes_detected
+                        if state == "WAITING_BACK" and has_any_back and not front_only_visible and active_cycle_data.get("back_first_seen_time") is None:
+                            active_cycle_data["back_first_seen_time"] = now_ts
+
                         back_seen_ts = active_cycle_data.get("back_first_seen_time")
+                        gauge_attempted_fail = (distance_measurement_res is not None and not distance_measurement_res.get("is_valid"))
+                        # Allow minor 1-frame YOLO back-class blink if back_path/back features remain visible
+                        blink_grace = (
+                            not should_run_gauge
+                            and active_cycle_data.get("plug_fail_streak", 0) > 0
+                            and has_any_back
+                            and not front_only_visible
+                        )
                         is_settled_back = (
                             state == "WAITING_BACK"
-                            and should_run_gauge
                             and not front_only_visible
                             and not orb_switching
                             and not roi_warning
-                            and (detected_back_panel_class is not None or has_back_detected)
+                            and has_any_back
                             and (back_seen_ts is not None)
                             and ((now_ts - back_seen_ts) >= plug_settle_sec)
-                            and (distance_measurement_res is not None and not distance_measurement_res.get("is_valid"))
+                            and (gauge_attempted_fail or blink_grace)
                         )
 
                         prev_fail_center = active_cycle_data.get("plug_fail_last_center")
                         part_moving = False
                         if cur_part_center is not None and prev_fail_center is not None:
                             move_px = float(np.hypot(cur_part_center[0] - prev_fail_center[0], cur_part_center[1] - prev_fail_center[1]))
-                            if move_px > 15.0:
+                            if move_px > 35.0:
                                 part_moving = True
 
                         if is_settled_back and not part_moving:
                             active_cycle_data["plug_fail_last_center"] = cur_part_center or prev_fail_center
-                            active_cycle_data["plug_fail_streak"] = active_cycle_data.get("plug_fail_streak", 0) + 1
+                            if gauge_attempted_fail:
+                                active_cycle_data["plug_fail_streak"] = active_cycle_data.get("plug_fail_streak", 0) + 1
                             if active_cycle_data.get("plug_fail_start_time") is None:
                                 active_cycle_data["plug_fail_start_time"] = now_ts
-                            reason = (distance_measurement_res or {}).get("fail_reason") or (
+                            reason = (distance_measurement_res or {}).get("fail_reason") or active_cycle_data.get("plug_fail_reason") or (
                                 "catch_plug_bend" if plug_class in ("catchplug_bend", "catchplug_wide") else "catch_plug_misaligned"
                             )
                             active_cycle_data["plug_fail_reason"] = reason
@@ -2578,9 +2670,11 @@ def yolo_worker_loop():
                                 active_cycle_data["defects_detected"].discard(other_reason)
                                 active_cycle_data["defects_detected"].add(reason)
                                 active_cycle_data["distance_measurement"] = None
+                                active_cycle_data["report_distance_measurement"] = None
+                                active_cycle_data["report_distance_frame"] = None
                                 frame_defects.append(reason)
                                 has_defect_detected = True
-                        else:
+                        elif state != "WAITING_BACK" or front_only_visible or not has_any_back or part_moving:
                             active_cycle_data["plug_fail_streak"] = 0
                             active_cycle_data["plug_fail_start_time"] = None
                             active_cycle_data["plug_fail_reason"] = None
@@ -2959,12 +3053,9 @@ def yolo_worker_loop():
                                         os.makedirs(temp_path, exist_ok=True)
                                         active_cycle_data["temp_folder"] = temp_path
 
-                                    # Save best available back frame (prefer current, fallback to stored latest)
+                                    # Save clean unannotated back frame; distance overlay is stamped once cleanly at cycle close
                                     full_raw = frame_to_process.copy()
-                                    dist_res = distance_measurement_res if (distance_measurement_res and distance_measurement_res.get("is_valid")) else active_cycle_data.get("distance_measurement")
-                                    if is_gauge_model and dist_res and dist_res.get("is_valid") and SU21_GAUGE is not None:
-                                        SU21_GAUGE.draw_overlay(full_raw, dist_res, scale=1.0)
-                                        active_cycle_data["distance_overlay_drawn"] = True
+                                    active_cycle_data["clean_back_raw"] = full_raw.copy()
                                     back_file = os.path.join(active_cycle_data["temp_folder"], "back.jpg")
                                     cv2.imwrite(back_file, full_raw, [cv2.IMWRITE_JPEG_QUALITY, 95])
                                     active_cycle_data["back_path"] = back_file
@@ -3093,16 +3184,20 @@ def yolo_worker_loop():
                         current_defects.append("out_of_bounds")
                     current_cycle["defects"] = current_defects
                     
-                    # Defect result assignment: finalize result in WAITING_REMOVE or when back checks complete
+                    # Defect result assignment: finalize result in WAITING_REMOVE, when back checks complete, or on active plug/distance NG
                     is_back_done = (ocr_done or ocr_timeout) and (active_cycle_data.get("back_path") is not None)
-                    if active_cycle_data["defects_detected"] and (cur_state == "WAITING_REMOVE" or is_back_done):
+                    has_live_dist_or_plug_ng = any(
+                        d in active_cycle_data["defects_detected"]
+                        for d in ("catch_plug_misaligned", "catch_plug_bend", "distance_out_of_spec", "distance_ng")
+                    )
+                    if active_cycle_data["defects_detected"] and (cur_state == "WAITING_REMOVE" or is_back_done or has_live_dist_or_plug_ng):
                         current_cycle["instruction_color"] = "red"
                         current_cycle["result"] = "NG"
                     elif is_back_done and not active_cycle_data["defects_detected"]:
                         current_cycle["instruction_color"] = "green"
                         current_cycle["result"] = "PASS"
                     elif cur_state != "WAITING_REMOVE" and not current_cycle["status"].startswith("Finished Cycle"):
-                        if current_cycle["result"] in ["NG", "PASS"] and not is_back_done:
+                        if current_cycle["result"] in ["NG", "PASS"] and not is_back_done and not has_live_dist_or_plug_ng:
                             current_cycle["result"] = "Awaiting analysis..."
             if needs_reset:
                 reset_cycle_state()
@@ -3329,6 +3424,13 @@ def status():
     resp["roi_side_tolerance_pct"] = ROI_SIDE_TOLERANCE_PCT
     resp["active_model_mode"] = ACTIVE_MODEL_KEY
     resp["locked_part_type"] = current_cycle.get("locked_part_type")
+    dm = current_cycle.get("gauge_distance") or {}
+    resp["circle_variant"] = active_cycle_data.get("circle_variant")
+    resp["active_gauge_name"] = (
+        dm.get("model_name")
+        or active_cycle_data.get("circle_variant")
+        or active_cycle_data.get("rect_variant")
+    )
     return jsonify(resp)
 
 @app.route('/api/set_model', methods=['POST'])
@@ -3348,8 +3450,12 @@ def set_model():
             active_cycle_data["dist_last_model"] = None
             active_cycle_data["dist_last_center"] = None
             active_cycle_data["dist_hold_frames"] = 0
+            active_cycle_data["report_distance_measurement"] = None
+            active_cycle_data["report_distance_frame"] = None
+            active_cycle_data["clean_back_raw"] = None
             _reset_plug_fail_state(active_cycle_data, clear_defects=True)
             active_cycle_data["rect_variant"] = None
+            active_cycle_data["circle_variant"] = None
             active_cycle_data["rect_no_variant_frames"] = 0
             active_cycle_data["orb_override_key"] = None
             active_cycle_data["orb_override_count"] = 0

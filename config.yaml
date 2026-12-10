@@ -2,14 +2,14 @@ ai:
   class_confidences:
     # --- Panel classes ---
     back: 0.60
-    circle_back: 0.40
-    cricle_back: 0.40      # model class ID typo in model
+    circle_back: 0.30
+    cricle_back: 0.30      # model class ID typo in model
     circle_front: 0.80
     cricle_front: 0.40     # typo alias
     front: 0.40
-    polygen_back: 0.40
+    polygen_back: 0.30
     polygen_front: 0.60
-    polygon_back: 0.40
+    polygon_back: 0.30
     polygon_front: 0.40
     # --- Hole / structural ---
     holes: 0.40
@@ -25,14 +25,14 @@ ai:
     leg_bend: 0.55
     line_mark: 0.55
     scrap_mark: 0.10
-    catchplug_bend: 0.45
-    catchplug_wide: 0.45
+    catchplug_bend: 0.20
+    catchplug_wide: 0.20
     # --- Rectangle SU2I/BN7I Gauge features ---
     catch_plug: 0.35
-    lwd: 0.35
-    lwb: 0.35
-    su2i: 0.35
-    wide: 0.35
+    lwd: 0.12
+    lwb: 0.12
+    su2i: 0.12
+    wide: 0.20
     # --- OCR classes ---
     serial: 0.10
     serial_area: 0.10
@@ -51,9 +51,9 @@ ai:
     history_window: 7
     deadband_mm: 0.05
     smoothing_factor: 0.35
-    plug_settle_sec: 0.8
-    plug_fail_min_frames: 5
-    plug_fail_min_sec: 1.5
+    plug_settle_sec: 0.4
+    plug_fail_min_frames: 3
+    plug_fail_min_sec: 0.9
   part_presence:
     blue_thresh: 0.75
     laplacian_variance_min: 150.0
