@@ -842,6 +842,10 @@ def finalize_report_and_rename(c_data):
                     else:
                         c_data.setdefault("defects_detected", set()).discard("distance_out_of_spec")
                         c_data.setdefault("defects_detected", set()).discard("distance_ng")
+                elif c_data.get("plug_fail_streak", 0) >= 2:
+                    existing_defs = c_data.setdefault("defects_detected", set())
+                    if "catch_plug_bend" not in existing_defs and "catch_plug_misaligned" not in existing_defs:
+                        existing_defs.add(c_data.get("plug_fail_reason") or "catch_plug_bend")
 
             c_data.setdefault("defects_detected", set()).update(c_data.get("locked_front_defects", ()))
             defects = list(c_data.get("defects_detected", []))
@@ -1038,6 +1042,7 @@ def _reset_plug_fail_state(c_data, clear_defects=False):
     c_data["plug_fail_start_time"] = None
     c_data["plug_fail_reason"] = None
     c_data["plug_fail_last_center"] = None
+    c_data["plug_fail_logged"] = False
     if clear_defects and "defects_detected" in c_data:
         c_data["defects_detected"].discard("catch_plug_misaligned")
         c_data["defects_detected"].discard("catch_plug_bend")
@@ -1787,7 +1792,7 @@ def video_processing_loop():
                     elif dm_name in ("SU21", "LWB"):
                         curr_model = "RECTANGLE"
                 dist_overlay = current_distance_overlay if curr_model in ("RECTANGLE", "POLYGEN", "POLYGON", "CIRCLE") else None
-            if dist_overlay and dist_overlay.get("is_valid") and SU21_GAUGE is not None:
+            if dist_overlay and (dist_overlay.get("is_valid") or dist_overlay.get("plug_ref_fail")) and SU21_GAUGE is not None:
                 SU21_GAUGE.draw_overlay(annotated_frame, dist_overlay, scale=scale_ann)
 
             # --- Draw ROI on Live UI Feed ---
@@ -2620,9 +2625,9 @@ def yolo_worker_loop():
                     # Trigger when back panel is settled and gauge fails to locate reference point
                     if not (distance_measurement_res and distance_measurement_res.get("is_valid")):
                         gauge_cfg = APP_CONFIG.get("ai", {}).get("gauge", {}) if isinstance(APP_CONFIG.get("ai"), dict) else {}
-                        plug_settle_sec = float(gauge_cfg.get("plug_settle_sec", 0.4))
+                        plug_settle_sec = float(gauge_cfg.get("plug_settle_sec", 0.25))
                         plug_fail_min_frames = int(gauge_cfg.get("plug_fail_min_frames", 3))
-                        plug_fail_min_sec = float(gauge_cfg.get("plug_fail_min_sec", 0.9))
+                        plug_fail_min_sec = float(gauge_cfg.get("plug_fail_min_sec", 0.55))
 
                         now_ts = time.time()
                         has_any_back = (detected_back_panel_class is not None) or has_back_detected or has_serial_detected or has_holes_detected
@@ -2677,26 +2682,35 @@ def yolo_worker_loop():
                                 active_cycle_data["report_distance_frame"] = None
                                 frame_defects.append(reason)
                                 has_defect_detected = True
+
+                                fail_gauge_lbl = (
+                                    (distance_measurement_res or {}).get("model_name")
+                                    or active_cycle_data.get("circle_variant")
+                                    or active_cycle_data.get("rect_variant")
+                                    or ("AI3" if is_polygen_model else ("CIRCLE_1" if is_circle_model else "SU21"))
+                                )
+                                current_distance_overlay = {
+                                    "model_name": fail_gauge_lbl,
+                                    "is_valid": False,
+                                    "plug_ref_fail": True,
+                                    "fail_reason": reason,
+                                    "status": "NG",
+                                }
+                                if SU21_GAUGE is not None:
+                                    SU21_GAUGE.draw_fail_overlay(annotated_frame, fail_gauge_lbl, reason, scale=1.0)
+                                    if not active_cycle_data.get("plug_fail_logged"):
+                                        active_cycle_data["plug_fail_logged"] = True
+                                        try:
+                                            SU21_GAUGE.log_ng(current_distance_overlay, annotated_frame)
+                                        except Exception as g_log_err:
+                                            logger.error(f"[Distance Gauge] Error logging plug_fail NG: {g_log_err}")
                         elif state != "WAITING_BACK" or front_only_visible or not has_any_back or part_moving:
                             active_cycle_data["plug_fail_streak"] = 0
                             active_cycle_data["plug_fail_start_time"] = None
                             active_cycle_data["plug_fail_reason"] = None
+                            active_cycle_data["plug_fail_logged"] = False
                             if cur_part_center is not None:
                                 active_cycle_data["plug_fail_last_center"] = cur_part_center
-                        
-            # --- Defect Frame Save ---
-            # When defects are detected on the front panel, save the annotated frame once per cycle.
-            # annotated_frame already has all defect masks and bounding boxes drawn on it.
-            # This gives us a 3rd image (in addition to clean front + clean back) for the report.
-            if frame_defects and (has_front_detected or has_back_detected) and active_cycle_data["temp_folder"] is not None:
-                with lock:
-                    defect_frame_already_saved = active_cycle_data.get("defect_frame_path") is not None
-                if not defect_frame_already_saved:
-                    defect_file = os.path.join(active_cycle_data["temp_folder"], "defect_frame.jpg")
-                    cv2.imwrite(defect_file, annotated_frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
-                    with lock:
-                        active_cycle_data["defect_frame_path"] = defect_file
-                    logger.info(f"[Defect Frame] Saved annotated defect frame: {defect_file} (defects: {frame_defects})")
 
             # OCR logic (runs asynchronously)
             # GUARD: Only attempt OCR after front has been captured (temp_folder exists)
@@ -2850,6 +2864,18 @@ def yolo_worker_loop():
                         active_cycle_data["defects_detected"].update(locked_front)
 
                     active_cycle_data["defect_tracker"] = tracker
+                    # Save annotated defect frame only after at least one defect in this frame is confirmed
+                    confirmed_in_frame = [d for d in frame_defects if d in active_cycle_data["defects_detected"]]
+                    if (
+                        confirmed_in_frame
+                        and (has_front_detected or has_back_detected)
+                        and active_cycle_data["temp_folder"] is not None
+                        and active_cycle_data.get("defect_frame_path") is None
+                    ):
+                        defect_file = os.path.join(active_cycle_data["temp_folder"], "defect_frame.jpg")
+                        cv2.imwrite(defect_file, annotated_frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
+                        active_cycle_data["defect_frame_path"] = defect_file
+                        logger.info(f"[Defect Frame] Saved annotated defect frame: {defect_file} (confirmed: {confirmed_in_frame})")
                     if active_cycle_data["temp_folder"] is not None or (state == "WAITING_BACK" and back_box is not None):
                         active_cycle_data["max_holes_detected"] = min(
                             2, max(active_cycle_data["max_holes_detected"], frame_holes)
@@ -3089,10 +3115,19 @@ def yolo_worker_loop():
                                     current_cycle["instruction_color"] = "red"
                                     current_cycle["status"] = "Inspection Complete (Serial Missing)"
                                 elif ocr_done:
+                                    dm_ready = bool(
+                                        active_cycle_data.get("distance_measurement")
+                                        and active_cycle_data["distance_measurement"].get("is_valid")
+                                    )
                                     if active_cycle_data.get("defects_detected") or current_cycle.get("result") in ["NG", "FAIL"]:
                                         current_cycle["instruction"] = "NG - REMOVE THE PLATE"
                                         current_cycle["instruction_color"] = "red"
                                         current_cycle["status"] = "Inspection Complete (Defect Detected)"
+                                    elif is_gauge_model and not dm_ready:
+                                        # Do NOT show green OK before distance gauge either measures or confirms plug NG
+                                        current_cycle["status"] = "Verifying Distance Gauge..."
+                                        current_cycle["instruction"] = "CHECKING CATCH PLUG / GAUGE..."
+                                        current_cycle["instruction_color"] = "blue"
                                     else:
                                         current_cycle["instruction"] = "OK - REMOVE THE PLATE"
                                         current_cycle["instruction_color"] = "green"

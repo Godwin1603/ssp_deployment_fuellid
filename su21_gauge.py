@@ -199,6 +199,52 @@ class SU21DistanceGauge:
         gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
         return cv2.GaussianBlur(cv2.magnitude(gx, gy), (5, 5), 1.2)
 
+    @staticmethod
+    def _tip_patch_grad_p90(grad_map, th, tw, ox, tlx=0, tly=0):
+        """Returns 90th-percentile gradient magnitude in the vertical strip centered at tip offset ox."""
+        tx0 = max(0, int(round(ox)) - 35)
+        tx1 = min(tw, int(round(ox)) + 35)
+        ty0 = max(0, int(round(th * 0.15)))
+        ty1 = min(th, int(round(th * 0.85)))
+        if (tx1 - tx0) < 12 or (ty1 - ty0) < 16:
+            return None
+        y0, y1 = tly + ty0, tly + ty1
+        x0, x1 = tlx + tx0, tlx + tx1
+        if y0 < 0 or x0 < 0 or y1 > grad_map.shape[0] or x1 > grad_map.shape[1]:
+            return None
+        return float(np.percentile(grad_map[y0:y1, x0:x1], 90))
+
+    def _has_valid_plug_tip(self, work_grad, var, pt, min_ratio=0.48, min_abs_p90=25.0):
+        """
+        Verifies physical catch-plug tip edge strength at matched location pt.
+        Prevents TM_CCOEFF_NORMED (which normalizes variance out) from falsely
+        matching smooth bare metal next to the static outer panel rim when the
+        catch plug is bent away or missing.
+        """
+        if pt is None or work_grad is None:
+            return False
+        tg = var.get("tmpl_grad")
+        if tg is None:
+            return True
+        th, tw = tg.shape[:2]
+        ox, oy = var["offset"]
+        tlx = int(round(pt[0] - ox))
+        tly = int(round(pt[1] - oy))
+        ref_p90 = var.get("tip_grad_p90")
+        if ref_p90 is None:
+            ref_p90 = self._tip_patch_grad_p90(tg, th, tw, ox)
+            var["tip_grad_p90"] = ref_p90
+        match_p90 = self._tip_patch_grad_p90(work_grad, th, tw, ox, tlx=tlx, tly=tly)
+        if match_p90 is None or ref_p90 is None:
+            return True
+        if match_p90 < min_abs_p90 or match_p90 < (min_ratio * ref_p90):
+            logger.debug(
+                f"[{self.model_name}Gauge] Rejected flat-surface false match for {var['name']}: "
+                f"tip_p90={match_p90:.1f} vs ref={ref_p90:.1f} (ratio={match_p90 / max(ref_p90, 1e-5):.2f})"
+            )
+            return False
+        return True
+
     def preprocess(self, img):
         """Grayscale + CLAHE -> robust to glare and stamping reflections."""
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
@@ -279,6 +325,7 @@ class SU21DistanceGauge:
         pool = self.tmpl_A_variants if variants is None else variants
         best_pass = None  # (score, pt, name, min_score)
         best_any = None   # (score, pt, name, min_score)
+        work_grad = None
         for var in pool:
             roi = var["aligned_roi"] if aligned else var["roi"]
             var_margin = 0 if (aligned and margin is None) else margin
@@ -294,6 +341,11 @@ class SU21DistanceGauge:
             )
             if pt is None:
                 continue
+            if score >= min_sc and score < 0.72:
+                if work_grad is None:
+                    work_grad = self._grad_mag(gray)
+                if not self._has_valid_plug_tip(work_grad, var, pt):
+                    continue
             cand = (score, pt, var["name"], min_sc)
             if best_any is None or score > best_any[0]:
                 best_any = cand
@@ -321,6 +373,8 @@ class SU21DistanceGauge:
                 min_score=min_grad_score,
             )
             if pt is None:
+                continue
+            if not self._has_valid_plug_tip(work_grad, var, pt):
                 continue
             cand = (score, pt, f"{var['name']}_grad", min_grad_score)
             if best_any is None or score > best_any[0]:
@@ -432,6 +486,7 @@ class SU21DistanceGauge:
         pool = self.tmpl_A_variants if variants is None else variants
         best_pass = None
         best_any = None
+        gray_grad = None
         for var in pool:
             rx, ry, rw, rh = var["roi"]
             min_sc = var["min_score"]
@@ -446,6 +501,11 @@ class SU21DistanceGauge:
             )
             if pt is None:
                 continue
+            if score >= min_sc and score < 0.72:
+                if gray_grad is None:
+                    gray_grad = self._grad_mag(gray)
+                if not self._has_valid_plug_tip(gray_grad, var, pt):
+                    continue
             cand = (score, pt, var["name"], min_sc)
             if best_any is None or score > best_any[0]:
                 best_any = cand
@@ -735,9 +795,38 @@ class SU21DistanceGauge:
         return 0
 
     @staticmethod
+    def draw_fail_overlay(img, gauge_label, fail_reason, scale=1.0):
+        """Draws prominent red NG banner when Template A catch-plug reference point cannot be located."""
+        if img is None or not fail_reason:
+            return
+        font = cv2.FONT_HERSHEY_DUPLEX
+        badge_font_s = 0.55 if scale < 0.6 else 0.72
+        reason_text = "CATCH PLUG BEND / REF NOT FOUND" if fail_reason == "catch_plug_bend" else "CATCH PLUG MISALIGNED"
+        badge_title = f"{gauge_label or 'GAUGE'} GAUGE: {reason_text} "
+        badge_status = "[FAIL]"
+        color = (0, 0, 255)
+
+        (bw1, bh1), _ = cv2.getTextSize(badge_title, font, badge_font_s, 1)
+        (bw2, bh2), _ = cv2.getTextSize(badge_status, font, badge_font_s, 1)
+        bx, by = 12, 12
+        total_w = bw1 + bw2 + 24
+        total_h = max(bh1, bh2) + 14
+
+        cv2.rectangle(img, (bx, by), (bx + total_w, by + total_h), (15, 23, 42), -1)
+        cv2.rectangle(img, (bx, by), (bx + total_w, by + total_h), color, 1, cv2.LINE_AA)
+        cv2.putText(img, badge_title, (bx + 8, by + total_h - 5), font, badge_font_s, (255, 255, 255), 1, cv2.LINE_AA)
+        cv2.putText(img, badge_status, (bx + bw1 + 10, by + total_h - 5), font, badge_font_s, color, 1, cv2.LINE_AA)
+
+    @staticmethod
     def draw_overlay(img, result, scale=1.0):
         """Draws measurement line, end ticks, and status badge on an annotated frame with crisp anti-aliasing."""
-        if not result or not result.get("is_valid") or not result.get("pt_a") or not result.get("pt_b"):
+        if not result:
+            return
+        if not result.get("is_valid") or not result.get("pt_a") or not result.get("pt_b"):
+            if result.get("plug_ref_fail"):
+                SU21DistanceGauge.draw_fail_overlay(
+                    img, result.get("model_name", "GAUGE"), result.get("fail_reason"), scale=scale
+                )
             return
 
         pa = result["pt_a"]
@@ -906,6 +995,10 @@ class RectangleDistanceGauge:
     @staticmethod
     def draw_overlay(img, result, scale=1.0):
         SU21DistanceGauge.draw_overlay(img, result, scale=scale)
+
+    @staticmethod
+    def draw_fail_overlay(img, gauge_label, fail_reason, scale=1.0):
+        SU21DistanceGauge.draw_fail_overlay(img, gauge_label, fail_reason, scale=scale)
 
     def log_ng(self, result, frame):
         key = (result or {}).get("model_name", "SU21")

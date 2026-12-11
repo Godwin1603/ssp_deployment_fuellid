@@ -51,9 +51,9 @@ ai:
     history_window: 7
     deadband_mm: 0.05
     smoothing_factor: 0.35
-    plug_settle_sec: 0.4
+    plug_settle_sec: 0.25
     plug_fail_min_frames: 3
-    plug_fail_min_sec: 0.9
+    plug_fail_min_sec: 0.55
   part_presence:
     blue_thresh: 0.75
     laplacian_variance_min: 150.0
